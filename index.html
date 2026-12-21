@@ -96,7 +96,8 @@
         const cacheRead = (name) => {
             try {
                 const o = JSON.parse(localStorage.getItem('bm_' + name) || 'null');
-                return o && o.v === CACHE_VER && Date.now() - o.t < CACHE_MAX_AGE ? o.d : null;
+                const unsyncedBoard = name.startsWith('board_') && o?.d?.dirty;
+                return o && o.v === CACHE_VER && (unsyncedBoard || Date.now() - o.t < CACHE_MAX_AGE) ? o.d : null;
             } catch (e) { return null; }
         };
         const cacheWrite = (name, data) => { try { localStorage.setItem('bm_' + name, JSON.stringify({ v: CACHE_VER, t: Date.now(), d: data })); } catch (e) {} };
@@ -242,7 +243,8 @@
             const weekendClosed = !isWorkday && days < rules.WEEKEND_CLOSE_DAYS;
             const lastRegDay = addDays(date, -rules.WEEKEND_CLOSE_DAYS);
 
-            const court = parseFloat(s.Cost) || (isWorkday ? 200 : 120);
+            const specifiedCost = Number(String(s.Cost ?? "").trim() || NaN);
+            const court = Number.isFinite(specifiedCost) && specifiedCost >= 0 ? specifiedCost : (isWorkday ? 200 : 120);
             const extraShuttles = Math.max(0, Number(s.Extra_Shuttles) || 0);   // ลูกที่เติมเพิ่มหน้างาน เก็บเงินหน้างานรวมใน "คนละ"
             const shuttleCount = rules.SHUTTLES_PER_SESSION + extraShuttles;
             const shuttle = rules.SHUTTLECOCK_PRICE * shuttleCount;
@@ -665,6 +667,327 @@
                 {right && <span>{right}</span>}
             </h3>
         );
+
+        // ===================== Wrapped ประจำปี =====================
+        // สไลด์สรุปปีของผู้เล่น (ข้อมูลจาก action getWrapped) แตะขวา/ซ้ายเพื่อเลื่อน
+        // แนวดีไซน์: สีล้วนต่อสไลด์ ตัวเลขใหญ่ มีแคปชันแซะเบา ๆ ใต้ตัวเลข ส่วนสไลด์สุดท้ายเป็น "ใบประเมินราชการ"
+        const THAI_MONTHS_FULL = ['มกราคม', 'กุมภาพันธ์', 'มีนาคม', 'เมษายน', 'พฤษภาคม', 'มิถุนายน', 'กรกฎาคม', 'สิงหาคม', 'กันยายน', 'ตุลาคม', 'พฤศจิกายน', 'ธันวาคม'];
+        const THAI_MONTHS_SHORT = ['ม.ค.', 'ก.พ.', 'มี.ค.', 'เม.ย.', 'พ.ค.', 'มิ.ย.', 'ก.ค.', 'ส.ค.', 'ก.ย.', 'ต.ค.', 'พ.ย.', 'ธ.ค.'];
+        const WRAPPED_PERSONA = {
+            pillar:  { title: 'เสาหลักของก๊วน',   note: n => `ก๊วนนี้พังได้ถ้าไม่มี${n}` },
+            streak:  { title: 'ขาประจำไม่ขาดสาย', note: () => 'ฟอร์มไม่ตก หรือไม่มีอย่างอื่นทำ ไม่ขอวินิจฉัย' },
+            weekend: { title: 'สายวันหยุด',       note: n => `วันหยุดของคนอื่นคือวันทำงานของแขน${n}` },
+            workday: { title: 'สายหลังเลิกงาน',   note: () => 'เลิกงานแล้วยังไม่กลับบ้าน น่านับถือ' },
+            rookie:  { title: 'หน้าใหม่ไฟแรง',    note: () => 'มาไม่กี่ครั้ง แต่ทุกคนจำได้' },
+            regular: { title: 'ขาประจำสายชิล',    note: () => 'มาสม่ำเสมอ ไม่โดดเด่น ไม่เป็นภาระ' }
+        };
+        // ชุดสี (solid): พื้นสไลด์ / ตัวหนังสือ / พื้นการ์ดแคปชัน / ตัวหนังสือการ์ด
+        const WRAPPED_TONES = {
+            night:  { bg: '#04342C', fg: '#E1F5EE', card: '#085041', cfg: '#E1F5EE' },
+            teal:   { bg: '#1D9E75', fg: '#04342C', card: '#E1F5EE', cfg: '#085041' },
+            coral:  { bg: '#D85A30', fg: '#4A1B0C', card: '#FAECE7', cfg: '#712B13' },
+            purple: { bg: '#7F77DD', fg: '#26215C', card: '#EEEDFE', cfg: '#3C3489' },
+            amber:  { bg: '#EF9F27', fg: '#412402', card: '#FAEEDA', cfg: '#633806' },
+            pink:   { bg: '#D4537E', fg: '#4B1528', card: '#FBEAF0', cfg: '#72243E' },
+            blue:   { bg: '#378ADD', fg: '#042C53', card: '#E6F1FB', cfg: '#0C447C' }
+        };
+        const fmtHours = n => (Math.round(n * 2) / 2).toLocaleString('th-TH');
+        const fmtDayThai = iso => { const [, m, d] = String(iso).split('-'); return `${+d} ${THAI_MONTHS_SHORT[+m - 1]}`; };
+
+        // รูปโปรไฟล์ LINE (ถ้าโหลดไม่ได้หรือไม่มีรูป แสดงตัวอักษรแรกของชื่อแทน)
+        const WrappedAvatar = ({ src, name, size = 40, radius = '50%', border }) => {
+            const [bad, setBad] = useState(false);
+            const box = { width: size, height: size, borderRadius: radius, flexShrink: 0, border: border || 'none', boxSizing: 'border-box' };
+            return src && !bad
+                ? <img src={src} alt="" referrerPolicy="no-referrer" onError={() => setBad(true)} style={{ ...box, objectFit: 'cover' }} />
+                : <div style={{ ...box, background: 'rgba(0,0,0,0.2)', display: 'flex', alignItems: 'center', justifyContent: 'center', fontSize: size * 0.45, fontWeight: 700 }}>{String(name || '?').trim().charAt(0)}</div>;
+        };
+        const fmtMoney = n => '฿' + Math.round(n).toLocaleString('en-US');
+        const pctLine = (p, more) => p === null || p === undefined ? '' : `${more} ${p}% ของคนในก๊วน`;
+
+        const wrappedCaptions = st => ({
+            sessions: st.sessions < 5 ? 'ไม่เยอะ แต่ก็ไม่ใช่ศูนย์ ถือว่าเริ่มต้นได้'
+                : st.sessions < 20 ? `ในเวลานั้น${st.name}อาจได้นอน แต่${st.name}เลือกมาตบลูกขนไก่`
+                : 'ไม่มีใครถามว่าทำไม ระบบก็ไม่ถาม',
+            month: `${THAI_MONTHS_FULL[st.busiestMonth - 1]} ปฏิทินของ${st.name}คงเขียนว่า "ห้ามนัด"`,
+            streak: st.late >= 3 ? `มาสาย ${st.late} ครั้ง สนามอุ่นเครื่องเสร็จไปแล้ว`
+                : st.late === 0 ? 'ไม่เคยมาสายเลย ตรงเวลาจนน่าสงสัย'
+                : st.longestStreak >= 4 ? `มาติดกัน ${st.longestStreak} สัปดาห์ แปลว่าไม่ใช่ความบังเอิญแล้ว`
+                : 'ไม่ได้มาทุกสัปดาห์ แต่กลับมาทุกครั้งที่ระบบนึกถึง',
+            split: st.workdayHours >= st.weekendHours * 1.5 ? 'เลิกงานแล้วยังไม่กลับบ้าน น่านับถือ'
+                : st.weekendHours >= st.workdayHours * 1.5 ? `วันหยุดของคนอื่นคือวันทำงานของแขน${st.name}`
+                : 'ไม่เลือกวัน ไม่เลือกเวลา ขอแค่มีสนาม',
+            rank: st.ranks.hours === 1 ? 'ไม่มีรางวัลให้ แต่ระบบรับรู้'
+                : st.ranks.hours <= 3 ? 'เกือบถึงที่หนึ่งแล้ว อีกนิดเดียว หรือจะพอแค่นี้ก็ได้'
+                : st.ranks.hours <= st.players / 2 ? 'กลางตารางอย่างมีศักดิ์ศรี'
+                : 'ไม่เป็นไร ก๊วนต้องมีคนที่ยังมีชีวิตอื่น'
+        });
+
+        // ฟอนต์ของ Wrapped: Prompt (ตัวเลขใหญ่/หัวข้อ) และ Sarabun (ใบประเมินแบบหนังสือราชการ) โหลดตอนเปิด Wrapped เท่านั้น
+        const WRAPPED_FONT = { display: '"Prompt", "Noto Sans Thai", sans-serif', paper: '"Sarabun", "Noto Sans Thai", sans-serif' };
+        const loadWrappedFonts = () => {
+            if (document.getElementById('wrapped-fonts')) return;
+            const l = document.createElement('link');
+            l.id = 'wrapped-fonts'; l.rel = 'stylesheet';
+            l.href = 'https://fonts.googleapis.com/css2?family=Prompt:wght@500;700;800&family=Sarabun:wght@400;700&display=swap';
+            document.head.appendChild(l);
+        };
+
+        // เส้นคอร์ดแบดมินตัน (มุมมองจากด้านบน 13.4 x 6.1 ม. หน่วยในรูป = 10 ซม.) ตัดขอบคนละมุมในแต่ละสไลด์
+        const COURT_VIEWS = [
+            { vb: '-10 -6 81 146', rot: 0 },    // ทั้งคอร์ด
+            { vb: '-6 40 73 54', rot: 0 },      // ช่วงเน็ตกับเส้นเสิร์ฟสั้น
+            { vb: '-45 22 151 90', rot: 90 },   // คอร์ดวางนอน
+            { vb: '-4 92 52 48', rot: 0 },      // มุมหลังคอร์ด
+            { vb: '4 28 53 78', rot: 0 },       // เส้นกลาง
+            { vb: '-10 -6 81 146', rot: 180 }   // ทั้งคอร์ด กลับด้าน
+        ];
+        const CourtLines = ({ variant }) => {
+            const v = COURT_VIEWS[variant % COURT_VIEWS.length];
+            const ln = { stroke: 'currentColor', fill: 'none', strokeWidth: 3, vectorEffect: 'non-scaling-stroke' };
+            return (
+                <svg className="absolute inset-0 w-full h-full pointer-events-none" viewBox={v.vb} preserveAspectRatio="xMidYMid slice" style={{ opacity: 0.17 }} aria-hidden="true">
+                    <g transform={`rotate(${v.rot} 30.5 67)`}>
+                        <rect x="0" y="0" width="61" height="134" {...ln} />
+                        <line x1="4.6" y1="0" x2="4.6" y2="134" {...ln} />
+                        <line x1="56.4" y1="0" x2="56.4" y2="134" {...ln} />
+                        <line x1="0" y1="7.6" x2="61" y2="7.6" {...ln} />
+                        <line x1="0" y1="126.4" x2="61" y2="126.4" {...ln} />
+                        <line x1="4.6" y1="47.2" x2="56.4" y2="47.2" {...ln} />
+                        <line x1="4.6" y1="86.8" x2="56.4" y2="86.8" {...ln} />
+                        <line x1="30.5" y1="47.2" x2="30.5" y2="0" {...ln} />
+                        <line x1="30.5" y1="86.8" x2="30.5" y2="134" {...ln} />
+                        <line x1="-3" y1="67" x2="64" y2="67" {...ln} strokeWidth="6" strokeDasharray="1.2 1.2" />
+                    </g>
+                </svg>
+            );
+        };
+        // ลูกขนไก่
+        const Shuttle = ({ size = 16, className = '', style }) => (
+            <svg className={className} style={style} width={size} height={size} viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+                <circle cx="12" cy="19.5" r="2.6" fill="currentColor" />
+                <path d="M9.6 17.6L5.8 4.2M14.4 17.6L18.2 4.2M12 16.9V3M5.8 4.2Q12 1 18.2 4.2M7.3 9.6Q12 11.4 16.7 9.6" />
+            </svg>
+        );
+        // ตาข่ายเน็ตเหนือการ์ดแคปชัน
+        const NetStrip = () => (
+            <svg className="w-full mb-1.5" height="14" aria-hidden="true">
+                <defs><pattern id="wnet" width="9" height="9" patternUnits="userSpaceOnUse" patternTransform="rotate(45)"><path d="M0 0H9M0 0V9" stroke="currentColor" strokeWidth="1" fill="none" opacity="0.5" /></pattern></defs>
+                <rect x="0" y="4" width="100%" height="10" fill="url(#wnet)" />
+                <rect x="0" y="0" width="100%" height="4" rx="2" fill="currentColor" opacity="0.9" />
+            </svg>
+        );
+
+        // ชื่อธีมคาดข้ามทุกหน้า: "WRAPPED T-BAD 2026" วิ่งเป็นแถบเอียงเล็กน้อยเหนือการ์ดแคปชัน
+        const WrappedBand = ({ text, bg, fg }) => (
+            <div className="-mx-10 overflow-hidden whitespace-nowrap py-1.5 mb-4 text-[12px] font-extrabold tracking-[0.22em] select-none" style={{ background: fg, color: bg, transform: 'rotate(-2.5deg)' }} aria-label={text}>
+                {Array.from({ length: 7 }).map((_, k) => <span key={k} className="inline-flex items-center gap-2 mr-4" aria-hidden="true">{text}<Shuttle size={13} /></span>)}
+            </div>
+        );
+
+        // แบนเนอร์ชวนเปิด Wrapped ใต้การ์ดโปรไฟล์ในหน้าแรก
+        const WrappedBanner = ({ year, loading, onOpen, onHide }) => (
+            <div role="button" tabIndex={0} aria-label={`เปิดสรุป WRAPPED T-BAD ${year}`} onClick={onOpen} onKeyDown={e => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); onOpen(); } }}
+                className="relative rounded-[20px] mb-6 overflow-hidden shadow-sm cursor-pointer active:opacity-90" style={{ background: '#04342C', color: '#E1F5EE' }}>
+                <svg className="absolute inset-0 w-full h-full pointer-events-none" viewBox="0 0 200 80" preserveAspectRatio="xMidYMid slice" style={{ opacity: 0.16 }} aria-hidden="true">
+                    <g fill="none" stroke="currentColor" strokeWidth="1.2" vectorEffect="non-scaling-stroke">
+                        <rect x="8" y="6" width="184" height="68" /><line x1="8" y1="40" x2="192" y2="40" strokeDasharray="3 3" />
+                        <line x1="60" y1="6" x2="60" y2="74" /><line x1="140" y1="6" x2="140" y2="74" /><line x1="8" y1="23" x2="192" y2="23" /><line x1="8" y1="57" x2="192" y2="57" />
+                    </g>
+                </svg>
+                <Shuttle size={120} className="absolute pointer-events-none" style={{ right: -14, bottom: -26, opacity: 0.12, transform: 'rotate(-28deg)' }} />
+                <button onClick={e => { e.stopPropagation(); onHide(); }} aria-label="ซ่อนแบนเนอร์" className="absolute top-2 right-2 w-8 h-8 rounded-full text-[20px] leading-none opacity-70 active:opacity-50">×</button>
+                <div className="relative px-4 pt-4 pb-5">
+                    <div className="flex items-center gap-1.5 text-[12px] font-bold tracking-[0.2em]" style={{ color: '#9FE1CB' }}><Shuttle size={14} />WRAPPED T-BAD {year}</div>
+                    <div className="text-[22px] font-bold leading-snug mt-1">ปีนี้ตีไปเท่าไหร่<br />มาดูกัน</div>
+                    {loading && <div className="flex items-center gap-2 text-[13px] mt-2" style={{ color: '#9FE1CB' }}><IconLoader size={14} />กำลังโหลด...</div>}
+                </div>
+            </div>
+        );
+
+        const WrappedView = ({ stats, picture, onClose }) => {
+            const [i, setI] = useState(0);
+            useEffect(loadWrappedFonts, []);
+            const yr = stats.year;   // ใช้ ค.ศ.
+            const cap = stats.empty ? {} : wrappedCaptions(stats);
+            const BIG = 'text-[96px] leading-[0.95] font-extrabold tracking-tighter';
+            const MID = 'text-[64px] leading-[0.95] font-extrabold tracking-tighter';
+            const slides = []; // { tone, label, main, caption } หรือ { paper: true, body }
+
+            slides.push({ tone: 'night', noBrand: true, label: 'สรุปประจำปี', caption: `นี่คือปีของ${stats.name} ไม่ว่าจะอยากเห็นหรือไม่`,
+                main: <div>
+                    <div className="mb-6"><WrappedAvatar src={picture} name={stats.name} size={96} /></div>
+                    <div className="text-[16px] opacity-80 mb-1">ก๊วน</div>
+                    <div className="text-[40px] leading-[1.1] font-extrabold tracking-tight mb-3">{APP_NAME}</div>
+                    <div className="text-[88px] leading-[0.95] font-extrabold tracking-tighter">{yr}</div>
+                </div> });
+
+            if (stats.empty) {
+                slides.push({ tone: 'purple', avatar: { top: 112, right: 22, size: 84, rot: 7 }, label: 'ผลการค้นหา', caption: `ปีนี้ไม่เจอชื่อ${stats.name}เลย สบายดีไหม`,
+                    main: <div><div className="text-[18px] mb-2">รอบที่{stats.name}ไปเล่น</div><div className={BIG}>0</div></div> });
+            } else {
+                // 1) ภาพรวม: ชั่วโมง + จำนวนสัปดาห์ที่ตี
+                slides.push({ tone: 'teal', avatar: { top: 112, right: 22, size: 84, rot: 7 }, label: 'ภาพรวมของปี', caption: cap.sessions,
+                    main: <div>
+                        <div className="text-[18px] mb-1">{stats.name}ตีแบดไป</div>
+                        <div className={BIG}>{fmtHours(stats.hours)}</div>
+                        <div className="text-[28px] font-bold mt-1">ชั่วโมง</div>
+                        <div className="text-[16px] mt-6">{stats.sessions} รอบ · {fmtDayThai(stats.first)} ถึง {fmtDayThai(stats.last)}</div>
+                        <div className="mt-5 pt-4" style={{ borderTop: '1px solid rgba(4,52,44,0.3)' }}>
+                            <div className="text-[16px]">ตีมาทั้งหมด</div>
+                            <div className="text-[34px] font-extrabold leading-tight">{stats.weeksPlayed} <span className="text-[18px] font-bold">สัปดาห์ จาก {stats.weeksHeld}</span></div>
+                            {stats.weeksPct !== null && <div className="text-[15px] mt-1">{pctLine(stats.weeksPct, 'มากกว่า')}</div>}
+                        </div>
+                    </div> });
+
+                // 2) เดือนที่หนักที่สุด
+                const max = Math.max(...stats.monthCounts, 1);
+                slides.push({ tone: 'coral', avatar: { top: 108, right: 22, size: 60, rot: -8, radius: 18 }, label: 'เดือนที่หนักที่สุด', caption: cap.month,
+                    main: <div className="w-full">
+                        <div className="text-[44px] font-extrabold leading-tight">{THAI_MONTHS_FULL[stats.busiestMonth - 1]}</div>
+                        <div className="text-[17px] mb-5">{stats.busiestMonthCount} รอบ · {fmtHours(stats.monthHours)} ชม. · ใช้ลูกขนไก่ {stats.monthShuttles} ลูก</div>
+                        <div className="flex items-end gap-1.5 h-[90px]">
+                            {stats.monthCounts.map((n, k) => (
+                                <div key={k} className="flex-1 h-full flex items-end">
+                                    <div className="w-full rounded-t" style={{ height: `${n ? Math.max(8, (n / max) * 100) : 2}%`, background: k + 1 === stats.busiestMonth ? '#FAECE7' : '#4A1B0C', opacity: k + 1 === stats.busiestMonth ? 1 : 0.35 }} />
+                                </div>
+                            ))}
+                        </div>
+                        <div className="flex gap-1.5 mt-1.5 text-[10px]">
+                            {THAI_MONTHS_SHORT.map((m, k) => <span key={k} className="flex-1 text-center">{m.replace('.', '')}</span>)}
+                        </div>
+                        {stats.monthBuddies.length > 0 && (
+                            <div className="mt-6">
+                                <div className="text-[15px] mb-1">ตีด้วยกันบ่อยสุดในเดือนนี้</div>
+                                {stats.monthBuddies.map((b, k) => (
+                                    <div key={k} className="flex items-center gap-3 py-1 text-[18px] font-bold leading-snug"><WrappedAvatar src={b.pic} name={b.name} size={32} /><span className="flex-1 truncate">{b.name}</span><span className="shrink-0">{b.count} รอบ</span></div>
+                                ))}
+                            </div>
+                        )}
+                    </div> });
+
+                // 3) มาติดกันกี่สัปดาห์ / มาสายกี่ครั้ง
+                slides.push({ tone: 'amber', avatar: { top: 118, right: 20, size: 100, rot: -9 }, label: 'ความสม่ำเสมอ', caption: cap.streak,
+                    main: <div className="w-full">
+                        <div className="text-[17px] mb-1">มาติดกัน</div>
+                        <div className="flex items-baseline gap-2"><span className={MID}>{stats.longestStreak}</span><span className="text-[24px] font-bold">สัปดาห์</span></div>
+                        {stats.streakPct !== null && <div className="text-[15px] mt-1">{pctLine(stats.streakPct, 'มากกว่า')}</div>}
+                        <div className="mt-8 pt-5" style={{ borderTop: '1px solid rgba(65,36,2,0.3)' }}>
+                            <div className="text-[17px] mb-1">มาสาย <span className="text-[13px] opacity-75">(ลงชื่อเป็นท้าย ๆ)</span></div>
+                            <div className="flex items-baseline gap-2"><span className={MID}>{stats.late}</span><span className="text-[24px] font-bold">ครั้ง</span></div>
+                            {stats.late > 0 && stats.latePct !== null && <div className="text-[15px] mt-1">{pctLine(stats.latePct, 'สายกว่า')}</div>}
+                        </div>
+                    </div> });
+
+                // 4) คุณเป็นสายไหน
+                const th = (stats.workdayHours + stats.weekendHours) || 1;
+                slides.push({ tone: 'purple', avatar: { top: 106, center: true, size: 92, rot: 0 }, label: `${stats.name}เป็นสายไหน`, caption: cap.split,
+                    main: <div className="w-full">
+                        <div className="flex h-[26px] rounded overflow-hidden" style={{ background: '#EEEDFE55' }}>
+                            <div style={{ width: `${(stats.workdayHours / th) * 100}%`, background: '#26215C' }} />
+                            <div style={{ width: `${(stats.weekendHours / th) * 100}%`, background: '#EEEDFE' }} />
+                        </div>
+                        <div className="flex justify-between mt-3 text-[16px] font-medium"><span>วันทำงาน {fmtHours(stats.workdayHours)} ชม.</span><span>วันหยุด {fmtHours(stats.weekendHours)} ชม.</span></div>
+                        <div className="grid grid-cols-2 gap-4 mt-8">
+                            <div><div className="text-[15px]">ลูกขนไก่ที่ใช้</div><div className="text-[40px] font-extrabold leading-tight">{stats.shuttles}</div><div className="text-[14px]">ลูก</div></div>
+                            <div><div className="text-[15px]">เพื่อนที่ตีด้วย</div><div className="text-[40px] font-extrabold leading-tight">{stats.friends}</div><div className="text-[14px]">คน</div></div>
+                        </div>
+                        {stats.topPlace && <div className="mt-8 text-[15px]">สนามที่ไปบ่อยที่สุด: <span className="font-bold">{stats.topPlace}</span> ({stats.topPlaceCount} รอบ)</div>}
+                    </div> });
+
+                // 5) อันดับ
+                const rows = [
+                    ['ชั่วโมงที่ตี', `${fmtHours(stats.hours)} ชม.`, stats.ranks.hours],
+                    ['ลูกขนไก่ที่ใช้', `${stats.shuttles} ลูก`, stats.ranks.shuttles],
+                    ['เงินที่จ่าย', fmtMoney(stats.money), stats.ranks.money],
+                    ['ลงชื่อก่อนใคร', `${stats.firstBird} ครั้ง`, stats.ranks.firstBird]
+                ];
+                slides.push({ tone: 'pink', avatar: { top: 106, left: 22, size: 68, rot: -6, radius: 22 }, label: `จากผู้เล่น ${stats.players} คน`, caption: cap.rank,
+                    main: <div className="w-full">
+                        <div className="text-[17px] mb-3">อันดับของ {stats.name}</div>
+                        {rows.map(([l, v, r], k) => (
+                            <div key={k} className="flex items-center justify-between py-3" style={{ borderTop: k ? '1px solid rgba(75,21,40,0.25)' : 'none' }}>
+                                <div><div className="text-[15px]">{l}</div><div className="text-[22px] font-bold leading-tight">{v}</div></div>
+                                <div className="text-[48px] font-extrabold leading-none tracking-tighter">{r ? '#' + r : '–'}</div>
+                            </div>
+                        ))}
+                    </div> });
+            }
+
+            const P = WRAPPED_PERSONA[stats.persona];
+            const stamp = stats.empty ? 'ไม่พบตัวตน' : P.title;
+            slides.push({ paper: true, body: (
+                <div className="w-full" style={{ color: '#2B2A26', fontFamily: WRAPPED_FONT.paper }}>
+                    <div className="rounded-[10px] px-5 py-6" style={{ background: '#F3EEDF', border: '1px solid #D9D1B8' }}>
+                        <div className="text-[12px] tracking-wider text-center pb-2" style={{ borderBottom: '1px dashed #8C8672' }}>ก๊วน{APP_NAME} ฝ่ายสถิติ</div>
+                        <div className="text-[19px] font-bold text-center mt-4">รายงานผลการประเมิน</div>
+                        <div className="text-[12px] text-center mb-4">ประจำปี {yr} · ฉบับลับมาก</div>
+                        <div className="flex items-start gap-3">
+                          <div className="flex-1 min-w-0 text-[14px] leading-[2]">
+                            <div className="truncate">ผู้ถูกประเมิน: {stats.name}</div>
+                            {stats.empty ? <div>เข้าปฏิบัติงาน: 0 ครั้ง</div> : <>
+                                <div>เข้าปฏิบัติงาน: {stats.sessions} ครั้ง</div>
+                                <div>เวลาในสนาม: {fmtHours(stats.hours)} ชั่วโมง</div>
+                                <div>ค่าใช้จ่ายสะสม: {fmtMoney(stats.money)}</div>
+                                <div>อันดับในก๊วน: {stats.ranks.hours} จาก {stats.players}</div>
+                            </>}
+                            <div>{stats.empty ? 'ผลงานเป็นรูปธรรม: ไม่พบ' : `ผลงานเป็นรูปธรรม: ลูกขนไก่ ${Math.round(stats.shuttles) || 'ไม่ถึง 1'} ลูก (ไม่นับที่ตีออกนอกคอร์ด)`}</div>
+                          </div>
+                          <div className="shrink-0 p-1 mt-1" style={{ background: '#fff', border: '1px solid #8C8672' }}>
+                            <div style={{ width: 64, height: 80, overflow: 'hidden' }}><WrappedAvatar src={picture} name={stats.name} size={80} /></div>
+                          </div>
+                        </div>
+                        <div className="mt-5 mb-1 text-center text-[20px] font-bold px-3 py-1.5 mx-auto w-fit" style={{ border: '3px solid #A32D2D', color: '#A32D2D', transform: 'rotate(-4deg)' }}>{stamp}</div>
+                        {!stats.empty && <div className="text-[13px] text-center mt-3">{P.note(stats.name)}</div>}
+                        <div className="text-[12px] mt-5 pt-2" style={{ borderTop: '1px dashed #8C8672' }}>
+                            ก๊วนรวมทั้งปี {stats.group.sessions} รอบ · {stats.group.visits} การลงชื่อ<br />หมายเหตุ: ไม่มีค่าตอบแทน
+                        </div>
+                    </div>
+                    <div className="text-center mt-6">
+                        <button onClick={e => { e.stopPropagation(); onClose(); }} className="px-8 h-11 rounded-full text-[16px] font-semibold active:opacity-80" style={{ background: '#26215C', color: '#fff' }}>ปิดแฟ้ม</button>
+                    </div>
+                </div>
+            ) });
+
+            const last = slides.length - 1;
+            const go = d => setI(v => Math.min(last, Math.max(0, v + d)));
+            useEffect(() => {
+                const onKey = e => { if (e.key === 'ArrowRight') go(1); else if (e.key === 'ArrowLeft') go(-1); else if (e.key === 'Escape') onClose(); };
+                window.addEventListener('keydown', onKey);
+                return () => window.removeEventListener('keydown', onKey);
+            }, []);
+            const tap = e => { const r = e.currentTarget.getBoundingClientRect(); go(e.clientX - r.left < r.width * 0.3 ? -1 : 1); };
+            const s = slides[i];
+            const t = s.paper ? { bg: '#B8AE8F', fg: '#2B2A26' } : WRAPPED_TONES[s.tone];
+
+            return (
+                <div className="fixed inset-0 z-[350] select-none overflow-hidden" style={{ background: t.bg, color: t.fg, fontFamily: WRAPPED_FONT.display }} onClick={tap}>
+                    <CourtLines variant={i} />
+                    {!s.paper && <Shuttle size={230} className="absolute pointer-events-none" style={{ right: -50, bottom: 120, opacity: 0.1, transform: 'rotate(-28deg)' }} />}
+                    <div className="absolute left-0 right-0 flex gap-1.5 px-3" style={{ top: 'calc(env(safe-area-inset-top, 0px) + 12px)' }}>
+                        {slides.map((_, k) => <div key={k} className="flex-1 h-[3px] rounded-full" style={{ background: 'currentColor', opacity: k <= i ? 1 : 0.25 }} />)}
+                    </div>
+                    <button onClick={e => { e.stopPropagation(); onClose(); }} aria-label="ปิด"
+                        className="absolute right-3 w-9 h-9 rounded-full text-[22px] leading-none active:opacity-70"
+                        style={{ top: 'calc(env(safe-area-inset-top, 0px) + 24px)', background: 'rgba(0,0,0,0.15)' }}>×</button>
+                    {s.avatar && (
+                        <div className="absolute pointer-events-none" style={{ top: s.avatar.top, left: s.avatar.center ? '50%' : s.avatar.left, right: s.avatar.right, transform: `${s.avatar.center ? 'translateX(-50%) ' : ''}rotate(${s.avatar.rot || 0}deg)` }}>
+                            <WrappedAvatar src={picture} name={stats.name} size={s.avatar.size} radius={s.avatar.radius || '50%'} border={`4px solid ${t.card}`} />
+                        </div>
+                    )}
+                    <div key={i} className="animate-in h-full max-w-md mx-auto px-6 flex flex-col"
+                        style={{ paddingTop: 'calc(env(safe-area-inset-top, 0px) + 72px)', paddingBottom: 'calc(env(safe-area-inset-bottom, 0px) + 28px)' }}>
+                        {s.paper ? <><div className="flex-1 flex items-center">{s.body}</div><div className="mt-4"><WrappedBand text={`WRAPPED T-BAD ${yr}`} bg={t.bg} fg={t.fg} /></div></> : <>
+                            <div className="text-[15px] font-medium flex items-center gap-1.5"><Shuttle size={17} /><span>{s.label}</span>{!s.noBrand && <span className="ml-auto text-[12px] opacity-70 pr-12">{APP_NAME} {yr}</span>}</div>
+                            <div className="flex-1 flex items-center">{s.main}</div>
+                            <WrappedBand text={`WRAPPED T-BAD ${yr}`} bg={t.bg} fg={t.fg} />
+                            <div style={{ color: t.fg }}><NetStrip /></div>
+                            <div className="rounded-[14px] px-4 py-3 text-[16px] leading-snug" style={{ background: t.card, color: t.cfg }}>{s.caption}</div>
+                        </>}
+                    </div>
+                </div>
+            );
+        };
 
         const Row = ({ label, value, last }) => (
             <div className={`p-4 flex justify-between items-center gap-3 ${last ? '' : 'border-b border-gray-200'}`}>
@@ -1090,13 +1413,33 @@
         // ไม่ใช้เวลาจริง คู่ที่ 1-6 (ต่อคอร์ด) คือชั่วโมงแรก คู่ที่ 7-12 ชั่วโมงที่สอง
         // players = คนที่ลงชื่อในรอบ [{ id, name, skill, hours? ([ชม.แรก, ชม.สอง] ถ้าลงชั่วโมงเดียว) }], members = สมาชิกทั้งหมด (เลือกเป็น walk-in)
         // กระดานใช้ร่วมกันระหว่างแอดมินผ่านชีท Live (backend/Live.gs): กดแล้วหน้าจอเปลี่ยนทันที แล้วค่อยบันทึกเบื้องหลัง
-        // ถ้าแอดมินอีกคนบันทึกไปก่อน (เวอร์ชันไม่ตรง) server ส่งกระดานล่าสุดมา หน้าเว็บทำสิ่งที่กดค้างไว้ซ้ำบนกระดานนั้นแล้วบันทึกใหม่
+        // เมื่อเวอร์ชันชนกัน รวมการเช็กอินที่ปลอดภัย หรือรอให้แอดมินเลือกกระดาน
         // เครื่องอื่นดึงกระดานใหม่ทุก LIVE_POLL_MS ขณะเปิดหน้า และทันทีที่กลับมาที่แอป สำเนาในเครื่อง (localStorage) ใช้ตอนเน็ตหลุด
         // skills / nicknames = ฝีมือและชื่อเล่นของ guest เฉพาะรอบนี้ { id: 1|2|3 } / { id: "ต้น" }
         // (guest แต่ละรอบเป็นใครก็ไม่รู้ จึงไม่ใช้ Skill_Level/DisplayName ในชีท Users)
         const LIVE_EMPTY = { courts: 1, ahead: 2, tick: 0, checkins: [], extra: [], games: [], queue: [], skills: {}, nicknames: {} };
         const LIVE_POLL_MS = 10000;
         const liveBoardOf = state => ({ ...LIVE_EMPTY, ...(state || {}) });
+        // Replay lock intent only while the same matchup is still queued.
+        function mergeLiveActions(remote, pending) {
+            if (pending.length && pending.every(a => a.type === 'lock')) {
+                const queue = remote.queue.slice();
+                for (const action of pending) {
+                    const index = queue.findIndex(game => game.no === action.no && JSON.stringify(game.teams) === action.teams);
+                    if (index < 0) return null;
+                    queue[index] = { ...queue[index], locked: action.locked };
+                }
+                return { ...remote, queue };
+            }
+            if (!pending.every(action => action.type === 'checkin')) return null;
+            const checkins = remote.checkins.slice();
+            for (const action of pending) {
+                const existing = checkins.find(c => c.id === action.id);
+                if (existing?.left) return null;
+                if (!existing) checkins.push({ id: action.id, at: action.at, left: false });
+            }
+            return { ...remote, checkins };
+        }
         function LiveBoard({ sessionId, title, players, members, hours = 2, api, canSync, onShare, showToast }) {
             const store = 'board_' + sessionId;
             const saved = useMemo(() => cacheRead(store) || {}, [store]);   // { board, version, dirty }
@@ -1111,18 +1454,21 @@
             // ---- ซิงก์กับชีท ----
             const stRef = useRef(st);                       // กระดานล่าสุดในเครื่อง (อ่านได้ทันทีโดยไม่รอ render)
             const verRef = useRef(saved.version || 0);      // เวอร์ชันบน server ที่กระดานนี้แก้ต่อมา
-            const pendingRef = useRef(saved.dirty ? [{ fn: s => s, replan: false }] : []);   // สิ่งที่กดแล้วยังไม่ได้บันทึก (ไว้ทำซ้ำถ้าชนกัน)
+            const pendingRef = useRef(saved.dirty ? (saved.pending?.length ? saved.pending : [{ type: 'review' }]) : []);
+            const conflictRef = useRef(saved.conflict || null);
+            const [conflict, setConflict] = useState(conflictRef.current);
             const savingRef = useRef(false);
             const commit = board => {
                 stRef.current = board;
                 setSt(board);
-                cacheWrite(store, { board, version: verRef.current, dirty: pendingRef.current.length > 0 });
+                cacheWrite(store, { board, version: verRef.current, dirty: pendingRef.current.length > 0, pending: pendingRef.current, conflict: conflictRef.current });
             };
             const flush = async () => {
-                if (savingRef.current || !pendingRef.current.length) return;
+                if (savingRef.current || conflictRef.current || !pendingRef.current.length) return;
                 savingRef.current = true;
                 setSync('saving');
                 const sending = pendingRef.current.length;
+                const sentBoard = stRef.current;
                 let next = 'ok';
                 try {
                     const r = await api('liveSave', { session_id: sessionId, state: stRef.current, base_version: verRef.current });
@@ -1131,12 +1477,24 @@
                         pendingRef.current = pendingRef.current.slice(sending);
                         commit(stRef.current);
                     } else if (r.status === 'conflict') {
-                        // แอดมินอีกคนบันทึกก่อน: ทำสิ่งที่กดค้างไว้ซ้ำบนกระดานล่าสุดแล้วส่งใหม่
-                        let board = liveBoardOf(r.data.state);
-                        pendingRef.current.forEach(a => { board = refresh(a.fn(board), a.replan); });
-                        verRef.current = r.data.version;
                         setSel(null);
-                        commit(board);
+                        const remote = liveBoardOf(r.data.state);
+                        if (JSON.stringify(remote) === JSON.stringify(sentBoard)) {
+                            verRef.current = r.data.version;
+                            pendingRef.current = pendingRef.current.slice(sending);
+                            commit(stRef.current);
+                        } else {
+                            const merged = mergeLiveActions(remote, pendingRef.current);
+                            if (merged) {
+                                verRef.current = r.data.version;
+                                commit(pendingRef.current.every(a => a.type === 'lock') ? merged : refresh(merged, true));
+                            } else {
+                                conflictRef.current = r.data;
+                                setConflict(r.data);
+                                commit(stRef.current);
+                                next = 'conflict';
+                            }
+                        }
                     } else {
                         next = 'error';
                         showToast(r.message || 'บันทึกการจัดคู่ไม่สำเร็จ', 'error');
@@ -1158,7 +1516,8 @@
                         setSel(null);
                         commit(liveBoardOf(r.data.state));
                     } else if (r.data.version === 0 && stRef.current.checkins.length) {
-                        pendingRef.current.push({ fn: s => s, replan: false });   // มีแต่ในเครื่อง (ก่อนมีระบบซิงก์/ตอนเน็ตหลุด): ส่งขึ้นชีท
+                        pendingRef.current.push({ type: 'review' });
+                        commit(stRef.current);
                         return flush();
                     }
                     setSync('ok');
@@ -1175,9 +1534,16 @@
                     if (pendingRef.current.length) latest.current.flush(); else latest.current.pull();
                 };
                 tick();
+                const unsubscribe = window.demoBoard?.watch(sessionId, data => {
+                    if (savingRef.current || pendingRef.current.length || data.version <= verRef.current) return;
+                    verRef.current = data.version;
+                    setSel(null);
+                    commit(liveBoardOf(data.state));
+                    setSync('ok');
+                }, () => setSync('offline'));
                 const timer = setInterval(tick, LIVE_POLL_MS);
                 document.addEventListener('visibilitychange', tick);
-                return () => { clearInterval(timer); document.removeEventListener('visibilitychange', tick); };
+                return () => { unsubscribe?.(); clearInterval(timer); document.removeEventListener('visibilitychange', tick); };
             }, [sessionId]);
 
             // guest: ใช้ฝีมือ/ชื่อเล่นของรอบนี้ (label = ชื่อเดิม เช่น "guest 2")
@@ -1207,9 +1573,22 @@
                 return { ...s, queue: numberQueue(planned, s.queue, s.games) };
             };
             // ทุกการกดผ่านที่นี่: แก้กระดานในเครื่องทันที จำไว้ในรายการรอบันทึก แล้วส่งขึ้นชีท
-            const update = (fn, replan = false) => {
+            const resolveBoard = keepLocal => {
+                const other = conflictRef.current;
+                if (!other) return;
+                const prompt = keepLocal ? 'ใช้กระดานในเครื่องแทนกระดานส่วนกลางสำหรับรอบนี้?' : 'ใช้กระดานส่วนกลางและทิ้งการแก้ไขที่ยังไม่ส่งในเครื่องนี้?';
+                if (!window.confirm(prompt)) return;
+                verRef.current = other.version;
+                conflictRef.current = null;
+                setConflict(null);
+                pendingRef.current = keepLocal ? [{ type: 'review' }] : [];
+                commit(keepLocal ? stRef.current : liveBoardOf(other.state));
+                if (keepLocal) flush(); else { setSync('ok'); pull(); }
+            };
+            const update = (fn, replan = false, action = { type: 'review' }) => {
+                if (conflictRef.current) return showToast('เลือกกระดานที่จะใช้ก่อนแก้ไขต่อ', 'error');
                 setSel(null);
-                pendingRef.current.push({ fn, replan });
+                pendingRef.current.push(action);
                 commit(refresh(fn(stRef.current), replan));
                 flush();
             };
@@ -1227,7 +1606,10 @@
                 const c = checkin(id);
                 // guest ที่ยังไม่ได้ตั้งฝีมือรอบนี้: ถามชื่อเล่น/ฝีมือก่อนเช็กอิน
                 if (!c && (byId[id] || {}).guest && !(st.skills || {})[id]) return openAsk(id, 'checkin');
-                if (!c) return update(s => ({ ...s, checkins: [...s.checkins, { id, at: Date.now(), left: false }] }), true);
+                if (!c) {
+                    const at = Date.now();
+                    return update(s => ({ ...s, checkins: [...s.checkins, { id, at, left: false }] }), true, { type: 'checkin', id, at });
+                }
                 if (c.left) {
                     if (window.confirm(`${nameOf(id)} กลับมาเล่นต่อ?`)) update(s => ({ ...s, checkins: s.checkins.map(x => x.id === id ? { ...x, left: false, at: Date.now() } : x) }), true);
                     return;
@@ -1315,7 +1697,11 @@
                 update(s => ({ ...s, courts: n }), true);
             };
             const setAhead = n => update(s => ({ ...s, ahead: n, queue: s.queue.filter((g, j) => j < n || g.locked) }));
-            const toggleLock = k => update(s => ({ ...s, queue: s.queue.map((g, j) => j === k ? { ...g, locked: !g.locked } : g) }));
+            const toggleLock = k => {
+                const game = st.queue[k];
+                const action = { type: 'lock', no: game.no, teams: JSON.stringify(game.teams), locked: !game.locked };
+                update(s => ({ ...s, queue: s.queue.map((g, j) => j === k ? { ...g, locked: action.locked } : g) }), false, action);
+            };
             const redrawGame = k => update(s => ({ ...s, queue: s.queue.map((g, j) => j === k ? { no: g.no } : g) }));   // ช่องว่าง เลขเดิม ให้จัดใหม่
             const reset = () => { if (window.confirm('ล้าง Check in และประวัติเกมทั้งหมดของรอบนี้?')) update(() => ({ ...LIVE_EMPTY, courts: st.courts, ahead: st.ahead })); };
 
@@ -1387,11 +1773,21 @@
                         </span>
                     )}>จัดคู่ตีแบด</SectionTitle>
                     <div className={`text-[12px] px-4 -mt-1 mb-2 ${sync === 'offline' || sync === 'error' ? 'text-[#FF9500]' : 'text-gray-400'}`}>
-                        {sync === 'loading' ? 'กำลังโหลด'
+                        {conflict ? <div role="alert" className="rounded-lg bg-amber-50 p-3 text-gray-800">
+                            <strong>กระดานมีการแก้ไขจากสองเครื่อง</strong>
+                            <p>เลือกกระดานที่จะใช้สำหรับรอบนี้ ทั้งสองฉบับจะเก็บไว้จนกว่าจะเลือก</p>
+                            {[[st, 'ในเครื่อง'], [liveBoardOf(conflict.state), 'ส่วนกลาง']].map(([board, label]) => <details key={label} className="my-2">
+                                <summary>{label} · เช็กอิน {board.checkins.length} คน · เกม {board.games.length} · คิว {board.queue.length}</summary>
+                                <p>{board.checkins.map(c => nameOf(c.id) + (c.left ? ' (กลับแล้ว)' : '')).join(', ')}</p>
+                                <pre className="overflow-auto max-h-48">{JSON.stringify(board, null, 2)}</pre>
+                            </details>)}
+                            <button className="underline mr-4" onClick={() => resolveBoard(true)}>ใช้ฉบับในเครื่อง</button>
+                            <button className="underline" onClick={() => resolveBoard(false)}>ใช้ฉบับส่วนกลาง</button>
+                        </div> : sync === 'loading' ? 'กำลังโหลด'
                             : sync === 'saving' ? 'กำลังบันทึก...'
                             : sync === 'offline' ? 'ออฟไลน์: เก็บไว้ในเครื่องก่อน ต่อเน็ตได้จะส่งให้เอง'
                             : sync === 'error' ? <button onClick={() => flush()} className="underline">บันทึกไม่สำเร็จ แตะเพื่อลองใหม่</button>
-                            : 'อัปเดตทุก 10 วินาที'}
+                            : window.demoBoard ? 'ซิงก์แบบเรียลไทม์' : 'อัปเดตทุก 10 วินาที'}
                     </div>
 
                     {/* เช็กอิน */}
@@ -1605,7 +2001,11 @@
                         await onChanged();
                         return true;
                     }
-                    showToast(r.message || 'ทำรายการไม่สำเร็จ', 'error');
+                                        if (action === 'adminUpdateRegistrations' && r.code === 'NOT_FOUND') {
+                        await onChanged();
+                        setRegSession('');
+                    }
+showToast(r.message || 'ทำรายการไม่สำเร็จ', 'error');
                     return false;
                 } catch (e) {
                     showToast('เชื่อมต่อไม่ได้: ' + e.message, 'error');
@@ -2128,6 +2528,30 @@
                 setTimeout(() => setToast({ message: '', type: '' }), 3000);
             };
 
+            // ---- Wrapped ประจำปี ----
+            const [wrapped, setWrapped] = useState(null);          // ผลจาก getWrapped (เปิดสไลด์เมื่อมีค่า)
+            const [wrappedLoading, setWrappedLoading] = useState(false);
+            // แบนเนอร์ขึ้นช่วง ธ.ค.–ม.ค. (เวลาไทย) ม.ค. = สรุปของปีที่แล้ว ปิดได้ (จำต่อปีในเครื่อง) เติม ?wrapped ที่ท้ายลิงก์เพื่อดูนอกช่วง
+            const bkkNow = new Date(new Date().toLocaleString('en-US', { timeZone: 'Asia/Bangkok' }));
+            const wrappedYear = bkkNow.getMonth() === 0 ? bkkNow.getFullYear() - 1 : bkkNow.getFullYear();
+            const wrappedSeason = bkkNow.getMonth() === 11 || bkkNow.getMonth() === 0 || new URLSearchParams(window.location.search).has('wrapped');
+            const wrappedHideKey = 'wrappedBannerHidden_' + wrappedYear;
+            const [wrappedBannerHidden, setWrappedBannerHidden] = useState(() => { try { return localStorage.getItem(wrappedHideKey) === '1'; } catch (e) { return false; } });
+            const hideWrappedBanner = () => { setWrappedBannerHidden(true); try { localStorage.setItem(wrappedHideKey, '1'); } catch (e) { /* โหมดส่วนตัว: ปิดได้แค่รอบนี้ */ } };
+            const openWrapped = async () => {
+                if (wrappedLoading) return;
+                setWrappedLoading(true);
+                try {
+                    const r = await sendApiRequest('getWrapped', { year: wrappedYear });
+                    if (r.status === 'success') setWrapped(r.data);
+                    else showToast(r.message || 'โหลดสรุปประจำปีไม่สำเร็จ', 'error');
+                } catch (e) {
+                    showToast(e.message || 'โหลดสรุปประจำปีไม่สำเร็จ', 'error');
+                } finally {
+                    setWrappedLoading(false);
+                }
+            };
+
             // ---------- API ----------
             // ID token ของ LINE มีอายุ ~1 ชม. ถ้าหมดอายุไม่รีโหลดกลางงานเอง ให้ผู้ใช้เลือกว่าจะเข้าสู่ระบบใหม่ตอนไหน
             // token LINE ยังใช้ได้อีกเกิน 1 นาที (งานเบื้องหลัง เช่น ซิงก์กระดานจัดคู่ ใช้เช็กก่อนส่ง จะได้ไม่เด้งให้เข้าสู่ระบบใหม่เอง)
@@ -2156,7 +2580,8 @@
             };
 
             const sendApiRequest = async (action, payload = null) => {
-                const isRead = action === 'me' || action === 'getAllData';
+                if (window.demoBoard && ['liveGet', 'liveSave'].includes(action)) return window.demoBoard.request(action, payload);
+                const isRead = action === 'me' || action === 'getAllData' || action === 'getWrapped';
                 if (!isRead && !liffReady) await liffReadyPromise; // resolve เมื่อ liff.init จบ (สำเร็จหรือไม่) ถ้าไม่ได้ล็อกอิน server จะตอบ AUTH_REQUIRED เหมือนเดิม
                 if (!isRead && liffReady) {
                     const decoded = liff.getDecodedIDToken && liff.getDecodedIDToken();
@@ -2643,6 +3068,11 @@
                     const payload = { session_id: selectedSession.Session_ID, ...d };
                     if (statusChanged) payload.session_status = amWillCancel ? 'Cancelled' : 'Open';
                     const r = await sendApiRequest('adminUpdateRegistrations', payload);
+                    if (r.code === 'NOT_FOUND') {
+                        setShowAdminManager(false);
+                        closeSession();
+                        await fetchAllData();
+                    }
                     if (r.status !== 'success') throw new Error(r.message);
                     showToast('บันทึกแล้ว');
                     setShowAdminManager(false);
@@ -2836,6 +3266,10 @@
                                         className="shrink-0 px-4 h-8 rounded-full bg-gray-200/80 text-[15px] font-medium text-black active:opacity-70">จัดการข้อมูล</button>
                                 )}
                             </div>
+
+                            {currentUser && wrappedSeason && !wrappedBannerHidden && (
+                                <WrappedBanner year={wrappedYear} loading={wrappedLoading} onOpen={openWrapped} onHide={hideWrappedBanner} />
+                            )}
 
                             {live && renderLiveBoard(live.s, live.info)}
 
@@ -3230,6 +3664,7 @@
                 <div className="min-h-screen relative">
                     <Toast message={toast.message} type={toast.type} />
                     {submitting && <GlobalLoader />}
+                    {wrapped && <WrappedView stats={wrapped} picture={(lineProfile && lineProfile.picture) || (currentUser && currentUser.Profile_Pic) || ''} onClose={() => setWrapped(null)} />}
                     {showAdminPage && isAdminUser
                         ? <AdminPanel sessions={history ? history.sessions : sessions} users={users}
                             registrations={history ? history.registrations : allRegistrations} limits={ruleLimits}

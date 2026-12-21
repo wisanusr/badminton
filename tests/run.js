@@ -74,6 +74,41 @@ const tests = [];
 const test = (name, fn) => tests.push({ name, fn });
 const regsOf = (sheets, sid) => sheets.Registrations.rows.slice(1).filter(r => r[1] === sid);
 
+test('register: a missing or unreadable session date prevents registration until corrected', ({ G, sheets }) => {
+  const h = G('handleRequest');
+  const row = sheets.Sessions.rows.find(r => r[0] === 'S13');
+  for (const type of ['Workday', 'Weekend']) {
+    row[2] = type;
+    for (const invalid of ['', 'invalid']) {
+      row[1] = invalid;
+      expectCode(() => h('register', { session_id: 'S13' }, 'tokA'), 'INVALID_DATE');
+      assert.strictEqual(regsOf(sheets, 'S13').length, 0);
+    }
+  }
+  row[1] = inDays(10);
+  assert.strictEqual(h('register', { session_id: 'S13' }, 'tokA').status, 'success');
+});
+
+test('court costs agree on the session page and in LINE for free, blank and paid courts', ({ G, sheets }) => {
+  const html = fs.readFileSync(path.join(ROOT, 'index.html'), 'utf8');
+  const helpers = html.slice(html.indexOf('const hoursOf = r'), html.indexOf('// pairing:start'));
+  const summarize = vm.runInNewContext(helpers + '\nsummarize');
+  const ss = G('SpreadsheetApp').getActiveSpreadsheet();
+  sheets.Settings.appendRow(['LINE_POST_TEMPLATE', '{ค่าคอร์ด}/{ค่าลูก}/{คนละ}', '']);
+  const rules = G('getRules')(ss);
+  for (const type of ['Workday', 'Weekend']) {
+    for (const cost of [0, '0', '', ' ', 175]) {
+      const date = inDays(3);
+      const court = String(cost).trim() === '' ? (type === 'Workday' ? 200 : 120) : Number(cost);
+      const costs = summarize({ Type: type, Cost: cost, Date: date }, [], rules).costs;
+      assert.strictEqual(costs.court, court);
+      assert.strictEqual(costs.perHead, Math.ceil((court + 130) / 6));
+      const text = G('buildPostText')(ss, { date, type, cost }, [], {}, rules);
+      assert.strictEqual(text, [court, 130, costs.perHead].join('/'));
+    }
+  }
+});
+
 test('register: workday hour full -> FULL', ({ G }) => {
   expectCode(() => G('handleRequest')('register', { session_id: 'S1', hours_joined: 'All' }, 'tokA'), 'FULL');
 });
@@ -283,6 +318,87 @@ test('adminGetHistory: admins get every session and registration, others are ref
   expectCode(() => h('adminGetHistory', {}, null), 'AUTH_REQUIRED');
 });
 
+// ---- Wrapped (year in review): year 2020 so every session is in the past whenever the tests run ----
+function wrappedSheets(sheets) {
+  const d = s => new Date(s + 'T12:00:00+07:00');
+  sheets.Sessions.rows.length = 1;
+  sheets.Sessions.rows.push(
+    ['A1', d('2020-03-02'), 'Workday', 'Court A', 'Open', 200],
+    ['A2', d('2020-03-09'), 'Weekend', 'Court B', 'Open', 240],
+    ['A3', d('2020-03-16'), 'Workday', 'Court A', 'Open', 200],
+    ['A4', d('2020-04-06'), 'Workday', 'Court A', 'Cancelled', 200],   // cancelled: never counted
+    ['A5', d('2020-04-13'), 'Workday', 'Court A', 'Open', 200],
+    ['A6', d('2019-12-30'), 'Workday', 'Court A', 'Open', 200]);        // other year
+  sheets.Registrations.rows.length = 1;
+  sheets.Registrations.rows.push(
+    [1000, 'A1', 'U1', '18:00-19:00', false, 'Unpaid'], [1000, 'A2', 'U1', 'All', true, 'Unpaid'],
+    [1000, 'A3', 'U1', '16:00-18:00', false, 'Unpaid'], [1000, 'A4', 'U1', 'All', false, 'Unpaid'], [1000, 'A6', 'U1', 'All', false, 'Unpaid'],
+    [2000, 'A1', 'U2', 'All', false, 'Unpaid'], [500, 'A2', 'U2', 'All', false, 'Unpaid'], [5, 'A3', 'U2', 'All', false, 'Unpaid'], [1, 'A5', 'U2', 'All', false, 'Unpaid'],
+    [3000, 'A1', 'U3', 'All', false, 'Unpaid']);
+}
+
+test('getWrapped: counts only played, non-cancelled sessions of the year, for the signed-in player', ({ G, sheets }) => {
+  wrappedSheets(sheets);
+  const w = G('handleRequest')('getWrapped', { year: 2020 }, 'tokA').data;
+  assert.strictEqual(w.empty, false);
+  assert.strictEqual(w.sessions, 3);
+  assert.strictEqual(w.hours, 5);                  // 1 + 2 ("All") + 2 (16-18)
+  assert.strictEqual(w.workday, 2); assert.strictEqual(w.weekend, 1); assert.strictEqual(w.walkIns, 1);
+  assert.strictEqual(w.workdayHours, 3); assert.strictEqual(w.weekendHours, 2);
+  assert.strictEqual(w.held, 4);                   // A1, A2, A3, A5 (A4 cancelled, A6 other year)
+  assert.strictEqual(w.first, '2020-03-02'); assert.strictEqual(w.last, '2020-03-16');
+  assert.strictEqual(w.weeksPlayed, 3); assert.strictEqual(w.weeksHeld, 4);
+  assert.strictEqual(w.weeksPct, 50);              // Carol (1 week) is below, Bob (4) is above
+  assert.strictEqual(w.longestStreak, 3); assert.strictEqual(w.streakPct, 50);
+  assert.strictEqual(w.busiestMonth, 3); assert.strictEqual(w.busiestMonthCount, 3);
+  assert.strictEqual(w.monthHours, 5); assert.strictEqual(w.monthShuttles, 2.7);   // 2/3 + 1 + 1 shuttles' share
+  assert.strictEqual(JSON.stringify(w.monthBuddies), JSON.stringify([{ name: 'Bob', pic: '', count: 3 }, { name: 'Carol', pic: '', count: 1 }]));
+  assert.strictEqual(w.topPlace, 'Court A'); assert.strictEqual(w.topPlaceCount, 2);
+  assert.strictEqual(w.friends, 2);
+  assert.strictEqual(w.shuttles, 2.7);
+  assert.strictEqual(w.money, 460);                // 110 (330/3) + 185 (370/2) + 165 (330/2)
+  assert.strictEqual(w.firstBird, 1);              // A1 only (A2/A3 have fewer than 3 people)
+  assert.strictEqual(w.late, 0); assert.strictEqual(w.latePct, 0);
+  assert.strictEqual(JSON.stringify(w.ranks), JSON.stringify({ hours: 2, shuttles: 2, money: 2, firstBird: 1 }));
+  assert.strictEqual(w.players, 3);
+  assert.strictEqual(w.persona, 'pillar');         // 3 of 4 sessions
+  assert.strictEqual(w.group.visits, 8); assert.strictEqual(w.group.sessions, 4); assert.strictEqual(w.group.weeks, 4);
+  assert.strictEqual(w.group.money, 1360); assert.strictEqual(w.group.shuttles, 8);
+});
+
+test('getWrapped: the last two to register at a busy session count as late; no first-bird rank without one', ({ G, sheets }) => {
+  wrappedSheets(sheets);
+  sheets.Sessions.rows.push(['L1', new Date('2020-05-04T12:00:00+07:00'), 'Workday', 'Court A', 'Open', 200]);
+  [['U2', 1], ['U3', 2], ['X5', 3], ['U4', 4], ['U1', 5]].forEach(([id, t]) => sheets.Registrations.rows.push([t, 'L1', id, 'All', false, 'Unpaid']));
+  const w = G('handleRequest')('getWrapped', { year: 2020 }, 'tokA').data;
+  assert.strictEqual(w.late, 1);
+  assert.strictEqual(w.latePct, 75);               // U2, U3, X5 are below 1 of the 4 others
+  const carol = G('handleRequest')('getWrapped', { year: 2020 }, 'tokAdmin').data;
+  assert.strictEqual(carol.late, 1);               // Admin (U4) was fourth of five
+  assert.strictEqual(carol.ranks.firstBird, null); // never first
+});
+
+test('getWrapped: nothing played -> empty, no profile / no token refused, others\' data not leaked', ({ G, sheets }) => {
+  wrappedSheets(sheets);
+  const h = G('handleRequest');
+  const e = h('getWrapped', { year: 2020 }, 'tokAdmin').data;
+  assert.strictEqual(e.empty, true); assert.strictEqual(e.group.visits, 8);
+  const json = JSON.stringify(h('getWrapped', { year: 2020 }, 'tokA').data);
+  assert.ok(!/U2|U3|Ub|Line/.test(json));            // no ids of other players
+  assert.ok(!/Admin/.test(json));                    // only co-players of the busiest month are named
+  expectCode(() => h('getWrapped', { year: 2020 }, 'tokNew'), 'NO_PROFILE');
+  expectCode(() => h('getWrapped', { year: 2020 }, null), 'AUTH_REQUIRED');
+});
+
+test('getWrapped: a future session of the current year is not counted yet', ({ G, sheets }) => {
+  const d = s => new Date(s);
+  sheets.Sessions.rows.length = 1;
+  sheets.Sessions.rows.push(['F1', inDays(3), 'Workday', 'Court A', 'Open', 200]);
+  sheets.Registrations.rows.length = 1;
+  sheets.Registrations.rows.push([1, 'F1', 'U1', 'All', false, 'Unpaid']);
+  assert.strictEqual(G('handleRequest')('getWrapped', {}, 'tokA').data.empty, true);
+});
+
 test('adminGetHistory: not cached (sees sheet edits at once) and larger than the trimmed payload', ({ G, sheets }) => {
   const h = G('handleRequest');
   const trimmed = h('getAllData', {}, null).data;
@@ -317,6 +433,24 @@ test('adminUpdateRegistrations: updates hours + sets session status in one call'
   }, 'tokAdmin');
   assert.strictEqual(regsOf(sheets, 'S1').find(r => r[2] === 'X0')[3], '19:00-20:00');
   assert.strictEqual(sheets.Sessions.rows[1][4], 'Cancelled');
+});
+
+test('adminUpdateRegistrations: missing session, invalid input or failed batch changes none of the three sheets', ({ G, sheets, world }) => {
+  const save = p => G('handleRequest')('adminUpdateRegistrations', p, 'tokAdmin');
+  const snapshot = () => JSON.stringify([sheets.Users.rows, sheets.Registrations.rows, sheets.Sessions.rows]);
+  const before = snapshot();
+  const guest = { User_ID: 'NEW_123', DisplayName: 'Test' };
+  expectCode(() => save({ session_id: 'deleted', add: [guest] }), 'NOT_FOUND');
+  expectCode(() => save({ session_id: 'S3', session_status: 'Cancelled', add: [guest, null] }), 'BAD_INPUT');
+  world.hooks.beforeBatchRequest = i => { if (i === 2) throw new Error('batch rejected'); };
+  const payload = { session_id: 'S3', session_status: 'Cancelled', add: [guest], remove: ['U3'] };
+  assert.throws(() => save(payload), /batch rejected/);
+  assert.strictEqual(snapshot(), before);
+  world.hooks.beforeBatchRequest = null;
+  save(payload);
+  const saved = snapshot();
+  save(payload);
+  assert.strictEqual(snapshot(), saved);
 });
 
 test('adminUpdateRegistrations: legacy full-list payload still replaces the session', ({ G, sheets }) => {
@@ -667,6 +801,23 @@ test('claimPoint: no AuditLog row; a player added by hand after the data was cac
   assert.strictEqual(h('claimPoint', { session_id: 'C1' }, 'tokA').data.url, CARD);
   expectCode(() => h('claimPoint', { session_id: 'nope' }, 'tokA'), 'NOT_FOUND');
   assert.strictEqual(auditRows(sheets).length, 0, 'claims (ok or failed) leave no AuditLog row');
+});
+
+test('claimPoint: direct sheet removals and cancellations take effect with a warm cache', ({ G, world, sheets }) => {
+  const h = G('handleRequest');
+  setCard(sheets, CARD);
+  sheets.Sessions.rows.push(['C1', inDays(-1), 'Workday', 'A', 'Open', 200]);
+  const row = sheets.Sessions.rows.find(r => r[0] === 'C1');
+  const reg = [1, 'C1', 'U1', 'All', false, 'Unpaid'];
+  sheets.Registrations.appendRow(reg);
+  world.props.set(`point_C1_${dayStr(-1).replace(/-/g, '')}`, String(Date.now() - 3600000));
+  h('getAllData', {});
+  assert.strictEqual(h('claimPoint', { session_id: 'C1' }, 'tokA').data.url, CARD);
+  row[4] = 'Cancelled';
+  expectCode(() => h('claimPoint', { session_id: 'C1' }, 'tokA'), 'CANCELLED');
+  row[4] = 'Open';
+  sheets.Registrations.deleteRow(sheets.Registrations.getLastRow());
+  expectCode(() => h('claimPoint', { session_id: 'C1' }, 'tokA'), 'NOT_REGISTERED');
 });
 
 test('pointExpiryNotify: tells admins on the expiry day, then again only on days a card was due, once per day', ({ G, world, sheets }) => {

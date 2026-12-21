@@ -114,7 +114,8 @@ function buildPostText(ss, session, regs, nameById, rules) {
   const dd = +Utilities.formatDate(d, tz, "d"), mm = +Utilities.formatDate(d, tz, "M"), yyyy = +Utilities.formatDate(d, tz, "yyyy");
   const yy = String(yyyy).slice(-2);
 
-  const court = parseFloat(session.cost) || (isWorkday ? 200 : 120);
+  const specifiedCost = Number(String(session.cost ?? "").trim() || NaN);
+  const court = Number.isFinite(specifiedCost) && specifiedCost >= 0 ? specifiedCost : (isWorkday ? 200 : 120);
   const extra = Math.max(0, Number(session.extra) || 0); // ลูกที่เติมเพิ่มหน้างาน รวมอยู่ใน "คนละ"
   const shuttle = rules.SHUTTLECOCK_PRICE * (rules.SHUTTLES_PER_SESSION + extra);
   const total = court + shuttle;

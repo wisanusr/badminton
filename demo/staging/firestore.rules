@@ -1,0 +1,48 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+    match /lineAccounts/{uid} {
+      allow get: if request.auth != null && request.auth.uid == uid && request.auth.token.firebase.sign_in_provider == 'custom';
+    }
+    match /members/{id} {
+      allow get: if request.auth != null && request.auth.token.firebase.sign_in_provider == 'custom' &&
+        get(/databases/$(database)/documents/lineAccounts/$(request.auth.uid)).data.memberId == id;
+    }
+    function memberId() {
+      return get(/databases/$(database)/documents/lineAccounts/$(request.auth.uid)).data.memberId;
+    }
+    function activeMember() {
+      return request.auth != null && request.auth.token.firebase.sign_in_provider == 'custom' &&
+        get(/databases/$(database)/documents/members/$(memberId())).data.active == true;
+    }
+    match /sessions/{sessionId} {
+      allow get: if activeMember();
+      match /registrations/{id} {
+        allow get: if activeMember() && id == memberId();
+      }
+    }
+    match /boards/STAGING1 {
+            function activeLineAdmin() {
+        let link = get(/databases/$(database)/documents/lineAccounts/$(request.auth.uid)).data;
+        let member = get(/databases/$(database)/documents/members/$(link.memberId)).data;
+        return member.active == true && member.role == 'admin';
+      }
+      function isAdmin() {
+        return request.auth != null &&
+          ((request.auth.token.firebase.sign_in_provider == 'custom' && request.auth.uid.matches('line:U[0-9a-fA-F]{32}') && activeLineAdmin()) ||
+           (request.auth.token.firebase.sign_in_provider == 'google.com' && request.auth.token.email_verified == true &&
+            request.auth.token.email == 'leo.sillyolddog@gmail.com'));
+      }
+function validBoard(version) {
+        let board = request.resource.data;
+        return board.keys().hasAll(['version', 'state']) &&
+               board.keys().hasOnly(['version', 'state']) &&
+               board.version is int && board.version == version &&
+               board.state is string && board.state.size() <= 45000;
+      }
+      allow get: if isAdmin();
+      allow create: if isAdmin() && validBoard(1);
+      allow update: if isAdmin() && validBoard(resource.data.version + 1);
+    }
+  }
+}

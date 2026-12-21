@@ -4,10 +4,14 @@
   "description": "Build tooling only: scripts/build.mjs precompiles index.html (JSX + Tailwind) for Netlify. The backend is Apps Script and needs no install.",
   "scripts": {
     "build": "node scripts/build.mjs",
-    "test": "node tests/run.js && node tests/pairing.js"
+    "test": "node tests/run.js && node tests/pairing.js && node tests/board-recovery.js",
+    "demo": "npm run build && node scripts/demo.cjs"
   },
   "devDependencies": {
     "esbuild": "0.28.2",
+    "firebase": "^13.4.0",
+    "react": "18.3.1",
+    "react-dom": "18.3.1",
     "tailwindcss": "3.4.17"
   }
 }

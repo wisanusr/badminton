@@ -49,3 +49,5 @@ function requireUser(ss, line) {
   if (!user) fail("NO_PROFILE", "กรุณาสร้างหรือเลือกโปรไฟล์ก่อน");
   return user;
 }
+
+//

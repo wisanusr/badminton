@@ -1,0 +1,20 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+    match /boards/{sessionId} {
+      function isAdmin() {
+        return request.auth != null && request.auth.token.admin == true;
+      }
+      function validBoard(version) {
+        let board = request.resource.data;
+        return board.keys().hasAll(['version', 'state']) &&
+               board.keys().hasOnly(['version', 'state']) &&
+               board.version is int && board.version == version &&
+               board.state is string && board.state.size() <= 45000;
+      }
+      allow get: if isAdmin();
+      allow create: if isAdmin() && validBoard(1);
+      allow update: if isAdmin() && validBoard(resource.data.version + 1);
+    }
+  }
+}

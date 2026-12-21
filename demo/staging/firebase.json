@@ -1,0 +1,46 @@
+{
+  "auth": {
+    "providers": {
+      "googleSignIn": {
+        "oAuthBrandDisplayName": "Badminton Staging",
+        "supportEmail": "leo.sillyolddog@gmail.com"
+      }
+    }
+  },
+  "hosting": {
+    "site": "badminton-staging-7d4b29",
+    "public": "public",
+    "rewrites": [
+      {
+        "function": {
+          "region": "asia-southeast1",
+          "functionId": "lineLogin"
+        },
+        "source": "/api/line-login"
+      }
+    ]
+  },
+  "firestore": {
+    "rules": "firestore.rules"
+  },
+  "functions": {
+    "source": "functions"
+  },
+  "emulators": {
+    "functions": {
+      "host": "127.0.0.1",
+      "port": 5101
+    },
+    "ui": {
+      "enabled": false
+    },
+    "auth": {
+      "host": "127.0.0.1",
+      "port": 9299
+    },
+    "firestore": {
+      "host": "127.0.0.1",
+      "port": 8280
+    }
+  }
+}
