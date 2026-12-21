@@ -1,0 +1,1 @@
+{"name":"badminton-staging-functions","version":"1.0.0","private":true,"main":"index.js","engines":{"node":"22"},"dependencies":{"firebase-admin":"^14.5.1","firebase-functions":"^7.4.0"}}

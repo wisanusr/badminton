@@ -26,7 +26,8 @@ function register(ss, user, payload) {
   if (session.status !== "Open") fail("CLOSED", "รอบนี้ไม่ได้เปิดรับลงชื่อ");
 
   const sessionDate = toSessionDate(session.date);
-  const days = sessionDate ? daysUntil(sessionDate) : 0;
+  if (!sessionDate) fail("INVALID_DATE", "วันที่รอบไม่ถูกต้อง กรุณาแจ้งแอดมินตรวจสอบวันที่");
+  const days = daysUntil(sessionDate);
   if (days < 0) fail("PAST", "รอบนี้จบไปแล้ว");
 
   const isWorkday = session.type === "Workday";
@@ -110,17 +111,11 @@ function claimPoint(ss, line, payload) {
   return { status: "success", data: { url: card.url } };
 }
 
-// รอบเมื่อวานอยู่ในแคชของ getAllData อยู่แล้ว (ผู้เล่นหลายคนกดการ์ดพร้อมกันตอนเช้า) จึงไม่ต้องอ่านชีท Registrations ทั้งประวัติทุกครั้ง
-// ไม่เจอชื่อในแคช (รอบเก่า / เพิ่งแก้ชีทด้วยมือ / แอดมินทดสอบรอบที่ไม่ได้ลงชื่อ) ค่อยอ่านจากชีทจริงอีกที
+// ตรวจสิทธิ์จากชีทล่าสุด เพราะแอดมินอาจแก้สถานะรอบหรือรายชื่อโดยตรง
 function claimLookup(ss, sid, userId) {
-  const find = (sessions, regs) => {
-    const session = sessions.find(s => String(s.Session_ID).trim() === sid);
-    const registered = !!session && regs.some(r => String(r.Session_ID).trim() === sid && String(r.User_ID).trim() === userId);
-    return { session, registered };
-  };
-  const cached = getAllDataCached(ss);
-  const hit = find(cached.sessions || [], cached.registrations || []);
-  if (hit.registered) return hit;
   const all = getHistory(ss);
-  return find(all.sessions, all.registrations);
+  const session = all.sessions.find(s => String(s.Session_ID).trim() === sid);
+  const registered = !!session && all.registrations.some(r =>
+    String(r.Session_ID).trim() === sid && String(r.User_ID).trim() === userId);
+  return { session, registered };
 }

@@ -50,6 +50,7 @@ function formatDate(d, tz, pattern) {
   const iso = { Mon: 1, Tue: 2, Wed: 3, Thu: 4, Fri: 5, Sat: 6, Sun: 7 }[p.weekday];
   switch (pattern) {
     case 'yyyy-MM-dd': return `${p.year}-${p.month}-${p.day}`;
+    case 'Z': return '+0700';
     case 'yyyyMMdd': return `${p.year}${p.month}${p.day}`;
     case 'yyyy': return p.year;
     case 'M': return String(+p.month);
@@ -66,12 +67,42 @@ function mkWorld({ sheets, tokens = {} }) {
   const hooks = { onWaitLock: null }; // tests can simulate another request finishing while we wait for the lock
   const props = new Map();
   const ss = { getSheetByName: n => sheets[n] || null, insertSheet: n => (sheets[n] = mkSheet([[]])) };
+  const byId = Object.values(sheets);
+  byId.forEach((sheet, id) => {
+    sheet.getSheetId = () => id;
+    sheet.getMaxRows = () => Math.max(1000, sheet.rows.length);
+  });
+  ss.getId = () => 'fixture';
+  ss.getSpreadsheetTimeZone = () => 'Asia/Bangkok';
+  const batchUpdate = ({ requests }) => {
+    const staged = byId.map(s => s.rows.map(row => row.slice()));
+    requests.forEach((req, i) => {
+      if (hooks.beforeBatchRequest) hooks.beforeBatchRequest(i);
+      if (req.updateCells) {
+        const { start, fields, rows } = req.updateCells;
+        if (fields !== 'userEnteredValue') return;
+        const grid = staged[start.sheetId];
+        const row = grid[start.rowIndex] || (grid[start.rowIndex] = []);
+        rows[0].values.forEach((c, col) => {
+          const v = c.userEnteredValue;
+          row[start.columnIndex + col] = c.userEnteredFormat
+            ? new Date(Math.round((v.numberValue - 25569) * 86400000) - 7 * 3600000)
+            : Object.values(v)[0];
+        });
+      } else if (req.deleteDimension) {
+        const { sheetId, startIndex, endIndex } = req.deleteDimension.range;
+        staged[sheetId].splice(startIndex, endIndex - startIndex);
+      } else if (!req.appendDimension) throw new Error('unexpected batch request');
+    });
+    staged.forEach((rows, id) => { byId[id].rows = rows; });
+  };
   const fetchLog = [];
   return {
     sheets, cache, cacheTtl, props, fetchLog, hooks,
     globals: {
       console,
-      SpreadsheetApp: { getActiveSpreadsheet: () => ss },
+      SpreadsheetApp: { getActiveSpreadsheet: () => ss, flush() {} },
+      Sheets: { Spreadsheets: { batchUpdate } },
       CacheService: { getScriptCache: () => ({
         get: k => (cache.has(k) ? cache.get(k) : null),
         put: (k, v, ttl) => { cache.set(k, v); cacheTtl.set(k, ttl); },

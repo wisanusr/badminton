@@ -47,70 +47,96 @@ function updateTask(ss, payload) {
 // ยังรับรูปแบบเก่า { registrations:[...] } (เขียนทับทั้งรอบ) ชั่วคราวระหว่างรอ deploy หน้าเว็บใหม่
 function adminUpdateRegistrations(ss, payload) {
   const sid = String(payload.session_id || "").trim();
-  if (payload.session_status !== undefined) {
-    if (["Open", "Cancelled"].indexOf(payload.session_status) === -1) fail("BAD_INPUT", "สถานะไม่ถูกต้อง");
-    const res = setSessionStatus(ss, sid, payload.session_status, "");
-    if (res.status !== "success") fail("NOT_FOUND", res.message);
+    const session = sid && findSession(ss, sid);
+  if (!session) fail("NOT_FOUND", "ไม่พบรอบตีนี้ กรุณาโหลดรายชื่อรอบใหม่");
+  if (payload.session_status !== undefined && !["Open", "Cancelled"].includes(payload.session_status)) {
+    fail("BAD_INPUT", "สถานะไม่ถูกต้อง");
   }
-  if (payload.add === undefined && payload.remove === undefined && payload.update === undefined && payload.registrations === undefined) {
-    return { status: "success", message: "อัปเดตรายชื่อสำเร็จ" };
+  for (const key of ["registrations", "add", "update", "remove"]) {
+    if (payload[key] !== undefined && !Array.isArray(payload[key])) fail("BAD_INPUT", "รูปแบบรายชื่อไม่ถูกต้อง");
   }
-
-  const sheet = ss.getSheetByName("Registrations");
-  const usersSheet = ss.getSheetByName("Users");
-  const values = sheet.getDataRange().getValues();
-  const width = values[0].length;
-  const hoursOk = h => WORKDAY_HOURS.indexOf(String(h)) !== -1 ? String(h) : "All";
-
-  const newUserId = reg => {
-    const uid = String(reg.User_ID || "");
-    if (!uid.startsWith("NEW_")) return uid;
-    const id = "U" + Date.now() + Math.floor(Math.random() * 1000);
-    appendByHeaders(usersSheet, {
-      User_ID: id, DisplayName: safeText(String(reg.DisplayName || "Guest").slice(0, 40)),
-      Skill_Level: "C", Profile_Pic: "", Join_Date: new Date(), Line_UID: ""
-    });
-    return id;
+  const legacy = payload.registrations !== undefined;
+  const additions = legacy ? payload.registrations : payload.add || [];
+  const updates = new Map(), removals = new Set();
+  const hoursOf = r => WORKDAY_HOURS.includes(String(r.Hours_Joined)) ? String(r.Hours_Joined) : "All";
+  const idOf = value => {
+    if (!["string", "number"].includes(typeof value) || !String(value).trim()) fail("BAD_INPUT", "ไม่มีรหัสผู้เล่น");
+    return String(value).trim();
   };
-  const toRow = (reg, uid) => [
-    reg.Timestamp ? new Date(reg.Timestamp) : new Date(),
-    sid, uid, hoursOk(reg.Hours_Joined), false, reg.Payment_Status || "Unpaid"
-  ];
+  for (const r of payload.update || []) updates.set(idOf(r && r.User_ID), hoursOf(r));
+  for (const id of payload.remove || []) removals.add(idOf(id));
 
-  let rows = values.slice(1);
-  if (payload.registrations !== undefined) {
-    // รูปแบบเก่า: แทนที่ทั้งรอบ
-    rows = rows.filter(r => String(r[1]).trim() !== sid)
-      .concat((payload.registrations || []).map(reg => toRow(reg, newUserId(reg))));
-  } else {
-    const inSession = r => String(r[1]).trim() === sid;
-    const removeIds = (payload.remove || []).map(x => String(x).trim());
-    const updates = {};
-    (payload.update || []).forEach(u => { updates[String(u.User_ID).trim()] = hoursOk(u.Hours_Joined); });
+  // Prepare targeted writes and submit all three sheets in one atomic batch.
+  const requests = [];
+  const write = (sheet, rowIndex, columnIndex, data, fields = "userEnteredValue") => {
+    requests.push({ updateCells: { start: { sheetId: sheet.getSheetId(), rowIndex, columnIndex },
+      rows: [{ values: data }], fields } });
+  };
+  const cell = value => ({ userEnteredValue: typeof value === "boolean" ? { boolValue: value } : { stringValue: String(value) } });
+  const dateCell = date => {
+    if (!Number.isFinite(date.getTime())) fail("BAD_INPUT", "วันที่ลงชื่อไม่ถูกต้อง");
+    const offset = Utilities.formatDate(date, ss.getSpreadsheetTimeZone(), "Z");
+    const minutes = (Number(offset.slice(1, 3)) * 60 + Number(offset.slice(3))) * (offset[0] === "-" ? -1 : 1);
+    return { userEnteredValue: { numberValue: 25569 + (date.getTime() / 60000 + minutes) / 1440 },
+      userEnteredFormat: { numberFormat: { type: "DATE_TIME", pattern: "yyyy-mm-dd hh:mm:ss" } } };
+  };
+  const append = (sheet, values, newRows) => {
+    if (!newRows.length) return;
+    let start = values.length;
+    while (start > 1 && String(values[start - 1][0] || "").trim() === "") start--;
+    const extra = start + newRows.length - sheet.getMaxRows();
+    if (extra > 0) requests.push({ appendDimension: { sheetId: sheet.getSheetId(), dimension: "ROWS", length: extra } });
+    newRows.forEach((cells, i) => {
+      write(sheet, start + i, 0, cells);
+      cells.forEach((c, col) => {
+        if (c.userEnteredFormat) write(sheet, start + i, col, [c], "userEnteredFormat.numberFormat");
+      });
+    });
+  };
+  if (payload.session_status !== undefined) write(session.sheet, session.row - 1, 4, [cell(payload.session_status)]);
 
-    rows = rows.filter(r => !(inSession(r) && removeIds.indexOf(String(r[2]).trim()) !== -1));
-    rows.forEach(r => {
-      const uid = String(r[2]).trim();
-      if (inSession(r) && updates.hasOwnProperty(uid)) r[3] = updates[uid];
-    });
-    const present = {};
-    rows.forEach(r => { if (inSession(r)) present[String(r[2]).trim()] = true; });
-    (payload.add || []).forEach(reg => {
-      const existing = String(reg.User_ID || "");
-      if (!existing.startsWith("NEW_") && present[existing.trim()]) return; // มีอยู่แล้ว ไม่เพิ่มซ้ำ
-      const uid = newUserId(reg);
-      present[uid] = true;
-      rows.push(toRow(reg, uid));
-    });
+  const sheet = ss.getSheetByName("Registrations"), values = sheet.getDataRange().getValues();
+  const present = new Set(), deletedRows = [];
+  for (let i = 1; i < values.length; i++) {
+    if (String(values[i][1]).trim() !== sid) continue;
+    const uid = String(values[i][2]).trim();
+    if (legacy || removals.has(uid)) deletedRows.push(i);
+    else {
+      present.add(uid);
+      if (updates.has(uid)) write(sheet, i, 3, [cell(updates.get(uid))]);
+    }
   }
 
-  const all = rows.map(r => {
-    const row = r.slice(0, width);
-    while (row.length < width) row.push("");
-    return row;
-  });
-  if (values.length > 1) sheet.getRange(2, 1, values.length - 1, width).clearContent();
-  if (all.length) sheet.getRange(2, 1, all.length, width).setValues(all);
+  const users = getUsersTable(ss);
+  const known = new Set(users.values.slice(1).map(r => String(r[users.col("User_ID")]).trim()));
+  const newUsers = [], newRegs = [];
+  for (const reg of additions) {
+    let uid = idOf(reg && reg.User_ID);
+    if (uid.startsWith("NEW_")) {
+      // A retry with the same temporary client ID refers to the same guest.
+      const hash = Utilities.computeDigest(Utilities.DigestAlgorithm.SHA_256, JSON.stringify([sid, uid]));
+      uid = "U" + Utilities.base64EncodeWebSafe(hash).slice(0, 24);
+      if (!known.has(uid)) {
+        const profile = { User_ID: cell(uid), DisplayName: cell(String(reg.DisplayName || "Guest").slice(0, 40)),
+          Skill_Level: cell("C"), Join_Date: dateCell(new Date()) };
+        newUsers.push(users.values[0].map(h => profile[h] || cell("")));
+        known.add(uid);
+      }
+    }
+    if (present.has(uid)) continue;
+    present.add(uid);
+    newRegs.push([dateCell(reg.Timestamp ? new Date(reg.Timestamp) : new Date()), cell(sid), cell(uid),
+      cell(hoursOf(reg)), cell(false), cell(reg.Payment_Status || "Unpaid")]);
+  }
+  append(users.sheet, users.values, newUsers);
+  append(sheet, values, newRegs);
+  deletedRows.reverse().forEach(i => requests.push({ deleteDimension: { range: {
+    sheetId: sheet.getSheetId(), dimension: "ROWS", startIndex: i, endIndex: i + 1
+  } } }));
+  if (requests.length) {
+    SpreadsheetApp.flush();
+    Sheets.Spreadsheets.batchUpdate({ requests }, ss.getId());
+  }
   return { status: "success", message: "อัปเดตรายชื่อสำเร็จ" };
 }
 

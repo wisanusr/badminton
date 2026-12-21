@@ -1,6 +1,7 @@
 {
   "timeZone": "Asia/Bangkok",
   "exceptionLogging": "STACKDRIVER",
+  "dependencies": { "enabledAdvancedServices": [{ "userSymbol": "Sheets", "version": "v4", "serviceId": "sheets" }] },
   "runtimeVersion": "V8",
   "webapp": {
     "executeAs": "USER_DEPLOYING",
